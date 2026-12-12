@@ -1,0 +1,15 @@
+[package]
+name = "khsolve"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# no default features: its file-saving half needs an old bincode that no longer builds, and nothing here saves a game
+postflop-solver = { git = "https://github.com/b-inary/postflop-solver", default-features = false, features = ["rayon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
