@@ -1,0 +1,20 @@
+{
+  "board": ["Ks", "7d", "2c"],
+  "players": [
+    {"pos": "SB",  "range": "KK,77,AKs,KQs,QJs,T9s,A5s"},
+    {"pos": "BB",  "range": "22,K7s,AKo,KJs,JTs,98s,A4s"},
+    {"pos": "BTN", "range": "77,AA,KQo,KTs,QTs,65s,A3s"}
+  ],
+  "pot": 300,
+  "stack": 900,
+  "bet": "33%,75%",
+  "raise": "3x",
+  "raise_cap": 1,
+  "turn_buckets": 12,
+  "river_buckets": 12,
+  "max_iter": 300000,
+  "max_ms": 20000,
+  "seed": 1,
+  "threads": 1,
+  "dump": true
+}
