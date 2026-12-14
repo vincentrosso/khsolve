@@ -1,0 +1,42 @@
+name: solve3
+# Flops with three or more players, solved by multiway/ (sampled CFR). Same shards, artifacts and file names as solve.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      spots: { description: "spot list in spots3/, without .jsonl", required: true }
+      shards: { description: "how many jobs to split it into (20 run at once)", required: true, default: "64" }
+      minutes: { description: "minutes each job may spend solving", required: true, default: "300" }
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { list: "${{ steps.m.outputs.list }}" }
+    steps:
+      - id: m
+        run: echo "list=[$(seq -s, 0 $(( ${{ inputs.shards }} - 1 )))]" >> "$GITHUB_OUTPUT"
+  solve:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: { shard: "${{ fromJson(needs.plan.outputs.list) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "[$(date -u +%H:%M:%S)] $(nproc) cores, $(free -g | awk 'NR==2{print $2}') GB"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            multiway/target
+          key: multiway-${{ hashFiles('multiway/Cargo.lock', 'multiway/src/**') }}
+      - run: cd multiway && cargo build --release --locked 2>&1 | tail -5
+      - run: SOLVER_BIN=multiway/target/release/multiway node run_shard.js "spots3/${{ inputs.spots }}.jsonl" ${{ matrix.shard }} ${{ inputs.shards }} out ${{ inputs.minutes }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "3way-${{ inputs.spots }}-${{ matrix.shard }}"
+          path: out
+          compression-level: 9
+          retention-days: 14

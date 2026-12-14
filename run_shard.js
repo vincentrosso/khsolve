@@ -4,7 +4,7 @@
 // folder and it answers those spots at once. Stops starting new solves after MAX_MINUTES so the job can upload what it has.
 "use strict";
 const fs = require("fs"), path = require("path"), crypto = require("crypto"), { spawnSync } = require("child_process");
-const [file, shard, of, out, maxMin] = process.argv.slice(2), BIN = path.join(__dirname, "khsolve/target/release/khsolve");
+const [file, shard, of, out, maxMin] = process.argv.slice(2), BIN = process.env.SOLVER_BIN ? path.resolve(process.env.SOLVER_BIN) : path.join(__dirname, "khsolve/target/release/khsolve");   // SOLVER_BIN: another solver with the same JSON in and out (multiway)
 const log = (...a) => console.log("[" + new Date().toISOString().slice(11, 19) + "]", ...a);
 const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).filter((_, i) => i % +of === +shard);
 fs.mkdirSync(out, { recursive: true });
