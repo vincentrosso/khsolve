@@ -30,7 +30,7 @@ Threads share the tables without locks, so some updates are lost. One thread wit
 | Start | The flop (3 board cards), the turn (4) or the river (5). |
 | Hands on the starting street | Exact: one table row per combo, whichever street that is. |
 | Flop start: turn and river hands | Bucketed, as described in the next row. |
-| Turn start: river hands | Bucketed into `river_buckets` slices on the real five-card board (`turn_buckets` is not used). Not exact: exact river hands would need a row per combo per river card (46 times the rows of a river start) and that many more iterations; the bucketed table is what the flop start already uses. |
+| Turn start: river hands | Bucketed into `river_buckets` slices on the real five-card board (`turn_buckets` is not used). With `"river_exact": true` they are exact instead: one row per combo for each of the 48 river cards, no buckets (`river_buckets` is then not used). That is about 150 times the river rows on wide ranges and it converges far more slowly: see "Exact river hands on a turn start" before using it. |
 | River start | Nothing is bucketed and no card is dealt: every decision has a row per combo. |
 | Buckets | River bucket = where the hand stands on the final board among every hand in any player's starting range (share it beats, ties half), cut into `river_buckets` equal slices. Turn bucket = the rank of its average river standing, cut into `turn_buckets` slices. Defaults 30 and 30, at most 255. |
 | What a bucket forgets | The turn and river cards themselves (board texture), draws as such (a flush draw and a made hand of equal average strength share a turn bucket), and blockers. The betting history is remembered in full. |
@@ -70,6 +70,9 @@ Threads share the tables without locks, so some updates are lost. One thread wit
 - `bet`, `raise`, and `sizes` per street (`{"turn": ["66%", "a"], "river": ["66%", "a"]}` = [bets, raises]), as in
   khsolve. A turn start uses the `turn` and `river` entries, a river start the `river` entry.
 - `raise_cap`, `allin_threshold`, `turn_buckets`, `river_buckets`: see the table.
+- `river_exact` (default false): turn start only (a board of 4 cards), exact river hands instead of buckets. Any other
+  board is refused with an error. The output then has `"river_exact": true` under `abstraction`; without the option
+  nothing in the output changes.
 - `max_iter`, `max_ms` (default 10000): stop at the first reached. `seed`, `threads` (default 1), `max_gb` (default 12).
 - `linear` (default true), `avg_paths` (default 1).
 - `history`, `hand`, `ranges`, `dump`: as in khsolve. History tokens: `x c f`, `b<total>` / `r<total>` / `a` (nearest
@@ -169,6 +172,43 @@ stay apart are reached less than once in 10,000 hands and the acting player's ra
 river the first player bets 0.1% of the time, so its range after its own bet is a tenth of one combo); their shares
 are a ratio of two very small numbers. Per-hand strategies differ more than the shares do (turn, 115 s: total
 variation 0.018 at the first decision, range-weighted).
+
+### Exact river hands on a turn start (`river_exact`, laptop, `threads: 2`)
+
+The same three ranges, board Ks 7h 2d 9h (123 / 342 / 487 combos), pot 1000, stacks 13000, sizes `66%` / `a`:
+33 turn and 168 river decisions. Bucketed = 100 river buckets. Gaps are in points of an action's share of the range
+at a turn decision, over the decisions reached at least 1% of the time (12 to 14 of the 33), from `multiway diff`.
+
+| | bucketed (100) | exact |
+|---|---|---|
+| river table cells | 38,400 | 5,849,088 |
+| peak memory | 8 MB | 54 MB |
+| iterations a second | 500,000 to 557,000 | 404,000 to 448,000 |
+| seed 1 vs seed 2, largest gap: 5 s / 20 s / 100 s | 1.6 / 2.6 / 1.0 | 2.0 / 1.7 / 0.8 |
+| against its own 100 s answer, largest gap: 5 s / 20 s | 3.9 / 2.0 | 26.4 / 14.7 |
+| player values (pot 1000): 5 s | 354 / 288 / 359 | 496 / 261 / 245 |
+| player values: 20 s | 349 / 288 / 363 | 386 / 291 / 321 |
+| player values: 100 s | 350 / 287 / 364 | 358 / 289 / 353 |
+
+Bucketed against exact, same seed: largest gap 27.7 points after 5 s each, 16.8 after 20 s, 7.9 after 100 s
+(reach-weighted mean 8.5 / 6.4 / 2.9; the four seed pairings at 100 s give 7.6 to 8.3 and 2.9 to 3.2).
+
+What this says:
+
+- After 100 s the two answers are 8 points apart at the worst decision and 3 on average, against 1 point of
+  seed-to-seed noise. So they do differ by more than the noise.
+- That difference cannot be put down to bucketing. The exact run has not settled in 100 s: its answer still moves by
+  15 points between 20 s and 100 s, its player values are still drifting (first player 496, 386, 358) and they drift
+  TOWARDS the bucketed values (350), and the gap to the bucketed answer halves with each step in time. The largest
+  gap is at the decisions facing a bet after two checks, where the exact run had the bettor's opponents calling too
+  much early on and is still coming down.
+- Two seeds agreeing is not a sign that the exact run is done. Both seeds are wrong in the same direction (a slow
+  start with 150 times the river rows to fill), so they agree within 2 points at 5 s while both are 26 points from
+  where they are heading.
+- The bucketed run is within 4 points of its own 100 s answer after 5 s and within 2 after 20 s.
+
+For an answer in 5 to 20 seconds, use buckets. `river_exact` needs minutes on this spot and is a tool for checking
+the bucketing offline with long runs, which this measurement is too short to do.
 
 Toy check with a known answer (a `cargo test`): river start, two players, the bettor holds the nuts or nothing half
 and half, the other a bluff catcher, one pot-sized bet. 100,000 iterations (0.1 s): the nuts bet 100%, the bluff

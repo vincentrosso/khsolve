@@ -3,7 +3,8 @@
 // One iteration = for each player in turn: deal everybody a hand from their range and deal the cards still to come,
 // then walk the tree trying EVERY action at that player's decisions and ONE sampled action at everybody else's.
 // Regrets are stored per (decision, hand) on the street the solve starts on (flop, turn or river) and per
-// (decision, hand bucket) on the streets after it.
+// (decision, hand bucket) on the streets after it (or, for a turn start with river_exact, per (decision, river card,
+// hand) on the river).
 //
 // The average strategy is collected by separate cheap walks (see avg_pass) so that with three or more players it is
 // weighted by the player's own reach only.
@@ -101,6 +102,9 @@ pub struct Solver {
     river_bucket: Vec<u8>, // flop start: [turn card * 52 + river card][uid]; turn start: [river card][uid]
     pub linear: bool,
     pub avg_paths: usize,
+    /// turn start only: the river has a row per hand per river card instead of a row per bucket
+    pub river_exact: bool,
+    river_slot: [u8; 52], // a river card's place among the cards that are not on the board
 }
 
 /// one deal: everybody's hand, the turn and the river, and what each player's table row is on each street
@@ -119,7 +123,7 @@ pub struct Stats {
 
 impl Solver {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(n: usize, pot: i32, board: &[Card], mut tree: Tree, ranges: Vec<Vec<(Card, Card, f32)>>, tb: usize, rb: usize, linear: bool, avg_paths: usize) -> Solver {
+    pub fn new(n: usize, pot: i32, board: &[Card], mut tree: Tree, ranges: Vec<Vec<(Card, Card, f32)>>, tb: usize, rb: usize, linear: bool, avg_paths: usize, river_exact: bool) -> Solver {
         // the pool: every distinct hand, weighted by how often anybody holds it
         let mut pool: Vec<([Card; 2], f32)> = Vec::new();
         let mut hands = Vec::new();
@@ -150,13 +154,16 @@ impl Solver {
         // river bucket: where the hand stands among the pool on that final board (share of the pool it beats, ties half).
         // turn bucket: where its average river standing ranks among the pool on that turn card.
         // A turn start has one bucket table (per river card); a river start has none: every row is an exact hand.
-        let mut river_bucket = vec![0u8; [52 * 52, 52, 0][start] * np];
+        let river_exact = river_exact && start == 1;
+        let mut river_slot = [0u8; 52];
+        let live = (0..52u8).filter(|c| !board.contains(c)).enumerate().map(|(i, c)| river_slot[c as usize] = i as u8).count();
+        let mut river_bucket = vec![0u8; if river_exact { 0 } else { [52 * 52, 52, 0][start] * np }];
         let mut turn_bucket = vec![0u8; if start == 0 { 52 * np } else { 0 }];
         let mut ehs = vec![0f32; if start == 0 { 52 * np } else { 0 }];
         let dead = |c: Card| board.contains(&c);
         let mut order: Vec<(u32, usize)> = Vec::with_capacity(np);
         let mut pct = vec![0f32; np];
-        if start == 1 {
+        if start == 1 && !river_exact {
             for r in 0..52u8 {
                 if dead(r) {
                     continue;
@@ -221,9 +228,10 @@ impl Solver {
         let size = tree.layout(|p, st| match st {
             s if s == start => hands[p].len() as u64,
             1 => tb as u64,
+            _ if river_exact => (live * hands[p].len()) as u64,
             _ => rb as u64,
         }) as usize;
-        Solver { n, pot, board: board.to_vec(), start, tree, hands, cum, regret: Table::new(size), strat: Table::new(size), tb, rb, pool: np, turn_bucket, river_bucket, linear, avg_paths }
+        Solver { n, pot, board: board.to_vec(), start, tree, hands, cum, regret: Table::new(size), strat: Table::new(size), tb, rb, pool: np, turn_bucket, river_bucket, linear, avg_paths, river_exact, river_slot }
     }
 
     pub fn table_bytes(&self) -> u64 {
@@ -239,6 +247,7 @@ impl Solver {
         match street {
             s if s == self.start => h,
             1 => self.turn_bucket[turn as usize * self.pool + uid] as usize,
+            _ if self.river_exact => self.river_slot[river as usize] as usize * self.hands[p].len() + h,
             _ if self.start == 0 => self.river_bucket[(turn as usize * 52 + river as usize) * self.pool + uid] as usize,
             _ => self.river_bucket[river as usize * self.pool + uid] as usize,
         }
@@ -533,7 +542,7 @@ mod tests {
         // seat 0: a full-weight hand, a quarter-weight hand, and a full-weight hand that shares a card with seat 1
         let ranges = vec![vec![h("KdKh", 1.0), h("QdJd", 0.25), h("AcQh", 1.0)], vec![h("AcAd", 1.0), h("8s8h", 1.0)]];
         let tree = Tree::build(&cfg, &cfg.start(&[1000, 1000], 2));
-        let sv = Solver::new(2, 100, &board, tree, ranges, 1, 1, true, 1);
+        let sv = Solver::new(2, 100, &board, tree, ranges, 1, 1, true, 1, false);
         let mut rng = Rng::new(7);
         let (mut n, mut blocked) = ([0u32; 3], [0u32; 2]);
         for _ in 0..400_000 {

@@ -40,6 +40,8 @@ struct Spot {
     allin_threshold: Option<f64>,
     turn_buckets: Option<usize>,
     river_buckets: Option<usize>,
+    #[serde(default)]
+    river_exact: bool,
     max_ms: Option<u64>,
     max_iter: Option<u64>,
     max_gb: Option<f64>,
@@ -392,12 +394,19 @@ fn solve(text: &str) -> Value {
         fail("turn_buckets and river_buckets: 1 to 255".into());
     }
 
+    if sp.river_exact && first != 1 {
+        fail("river_exact: only for a turn start (a board of 4 cards). A flop start would need a row per hand per turn and river card; a river start is exact already".into());
+    }
+    let live = 52 - board.len() as u64; // the cards that can still come
+
     // size first, without building anything. The starting street has a row per hand, later streets a row per bucket.
     let start = cfg.start(&stacks, first as u8);
     let c = count(&cfg, &start, &mut HashMap::new());
     let street_cells = |st: usize| -> u64 {
         if st == first {
             (0..n).map(|p| c.act[st][p] * ranges[p].len() as u64).sum()
+        } else if sp.river_exact {
+            (0..n).map(|p| c.act[st][p] * ranges[p].len() as u64 * live).sum()
         } else {
             c.street_acts(st) * [0, tb, rb][st] as u64
         }
@@ -422,7 +431,7 @@ fn solve(text: &str) -> Value {
     }
 
     let tree = Tree::build(&cfg, &start);
-    let sv = Solver::new(n, sp.pot, &board, tree, ranges, tb, rb, sp.linear.unwrap_or(true), sp.avg_paths.unwrap_or(1));
+    let sv = Solver::new(n, sp.pot, &board, tree, ranges, tb, rb, sp.linear.unwrap_or(true), sp.avg_paths.unwrap_or(1), sp.river_exact);
     let setup_ms = t0.elapsed().as_millis() as u64;
     let threads = sp.threads.unwrap_or(1).max(1);
     let t1 = Instant::now();
@@ -437,6 +446,10 @@ fn solve(text: &str) -> Value {
         "gb": (gb(sv.table_bytes() + sv.aux_bytes()) * 1000.0).round() / 1000.0, "tree": tree_json,
         "ev": ev, "ev_sum": (ev.iter().sum::<f64>() * 10.0).round() / 10.0, "pot": sp.pot,
         "abstraction": { "turn_buckets": tb, "river_buckets": rb, "raise_cap": cfg.raise_cap, "linear": sv.linear, "avg_paths": sv.avg_paths } });
+    if sp.river_exact {
+        // only when asked for, so that every other spot prints exactly what it always did
+        out["abstraction"]["river_exact"] = json!(true);
+    }
     if first > 0 {
         // only on a later-street start, so that a flop start prints exactly what it always did
         out["start"] = json!(["flop", "turn", "river"][first]);
@@ -585,6 +598,61 @@ mod tests {
         assert!(n >= 10 && n1 >= 3);
         assert!(reached < 0.05, "decisions reached 1%+ of the time differ by {reached}");
         assert!(mean < 0.02, "reach-weighted mean gap {mean}");
+    }
+
+    /// a turn start without river_exact prints what the code before that option printed: spots/turn-golden.out.json
+    /// was written by that binary (one thread, seed 5, 20,000 iterations). With the option on, the same spot runs,
+    /// has a river row per hand per river card (48 cards left), and its dump holds turn decisions only.
+    #[test]
+    fn turn_start_river_exact_runs_and_off_is_unchanged() {
+        let strip = |mut v: Value| {
+            for k in ["setup_ms", "ms", "iters_per_sec", "us_per_iter_per_thread"] {
+                assert!(v.as_object_mut().unwrap().remove(k).is_some(), "{k} missing");
+            }
+            v.to_string()
+        };
+        let spot = include_str!("../spots/turn-golden.json");
+        let old: Value = serde_json::from_str(include_str!("../spots/turn-golden.out.json")).unwrap();
+        let off: Value = serde_json::from_str(&solve(spot).to_string()).unwrap();
+        assert!(strip(old) == strip(off.clone()), "a turn start no longer gives the output it gave before");
+
+        let mut sp: Value = serde_json::from_str(spot).unwrap();
+        sp["river_exact"] = json!(true);
+        let on = solve(&sp.to_string());
+        assert_eq!(on["start"], "turn");
+        assert_eq!(on["abstraction"]["river_exact"], true);
+        assert_eq!(on["iters"], 20000);
+        // the same tree; the turn tables are the same size and the river tables are rows per hand per river card
+        assert_eq!(on["tree"]["decisions"], off["tree"]["decisions"]);
+        assert_eq!(on["tree"]["table_cells"]["turn"], off["tree"]["table_cells"]["turn"]);
+        let (cells_on, cells_off) = (f(&on["tree"]["table_cells"]["river"]), f(&off["tree"]["table_cells"]["river"]));
+        // 12 buckets against 48 river cards times 23 to 33 hands
+        assert!(cells_on > cells_off * 48.0 * 23.0 / 12.0 && cells_on < cells_off * 48.0 * 33.0 / 12.0, "river cells {cells_on} against {cells_off}");
+        // the dump: the same turn decisions as with buckets, every hand's shares add up to one, the values add up to the pot
+        let (a, b) = (nodes(&on), nodes(&off));
+        assert!(a.len() == b.len() && a.keys().all(|k| b.contains_key(k)));
+        assert!(a.iter().all(|(k, v)| v["ends"] == true || (v["strategy"].is_object() && !k.contains('d'))));
+        assert_eq!(a[""]["actions"], json!(["x", "b225"]));
+        assert_eq!(a[""]["weights"], b[""]["weights"]);
+        for (hand, row) in a[""]["strategy"].as_object().unwrap() {
+            let sum: f64 = row.as_array().unwrap().iter().map(f).sum();
+            assert!((sum - 1.0).abs() < 0.005, "{hand}: shares add up to {sum}");
+        }
+        assert!((f(&on["ev_sum"]) - 300.0).abs() < 15.0, "values {} do not add up to the pot", on["ev"]);
+        // the river is reached and played from exact rows: a river decision after check, check, check and a card
+        sp["history"] = json!(["x", "x", "x", "d3s"]);
+        sp["dump"] = json!(false);
+        sp["hand"] = json!("KhKd");
+        let rv = solve(&sp.to_string());
+        assert_eq!(rv["node"]["hand"]["visited"], true, "{}", rv["node"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "river_exact: only for a turn start")]
+    fn river_exact_is_refused_on_a_flop_start() {
+        let mut sp: Value = serde_json::from_str(include_str!("../spots/tiny3.json")).unwrap();
+        sp["river_exact"] = json!(true);
+        solve(&sp.to_string());
     }
 
     /// a flop start prints what the code before later-street starts printed: spots/flop-golden.out.json was written
