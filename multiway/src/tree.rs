@@ -73,10 +73,11 @@ pub struct Config {
 const FORCE_ALLIN: f64 = 0.8; // a size that takes this share of the stack becomes all-in
 
 impl Config {
-    pub fn start(&self, stacks: &[i32]) -> State {
+    /// the first decision of the street the solve starts on (0 flop, 1 turn, 2 river)
+    pub fn start(&self, stacks: &[i32], street: u8) -> State {
         let mut stack = [0; MAXP];
         stack[..self.n].copy_from_slice(stacks);
-        State { street: 0, next: 0, pending: self.n as u8, raises: 0, folded: 0, allin: 0, cur_bet: 0, contrib: [0; MAXP], commit: [0; MAXP], stack }
+        State { street, next: 0, pending: self.n as u8, raises: 0, folded: 0, allin: 0, cur_bet: 0, contrib: [0; MAXP], commit: [0; MAXP], stack }
     }
 
     pub fn pot_now(&self, s: &State) -> i32 {
@@ -195,8 +196,7 @@ impl Config {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
     pub dec: [u64; 3],            // decisions per street
-    pub act_flop: [u64; MAXP],    // flop actions summed over decisions, per seat
-    pub act_late: [u64; 2],       // turn and river actions summed over decisions
+    pub act: [[u64; MAXP]; 3],    // actions summed over decisions, per street and seat
     pub term: u64,
 }
 
@@ -205,15 +205,19 @@ impl Counts {
         for i in 0..3 {
             self.dec[i] += o.dec[i];
         }
-        for i in 0..MAXP {
-            self.act_flop[i] += o.act_flop[i];
+        for st in 0..3 {
+            for i in 0..MAXP {
+                self.act[st][i] += o.act[st][i];
+            }
         }
-        self.act_late[0] += o.act_late[0];
-        self.act_late[1] += o.act_late[1];
         self.term += o.term;
     }
     pub fn edges(&self) -> u64 {
-        self.act_flop.iter().sum::<u64>() + self.act_late[0] + self.act_late[1]
+        self.act.iter().flatten().sum::<u64>()
+    }
+    /// actions on one street, summed over decisions and seats
+    pub fn street_acts(&self, st: usize) -> u64 {
+        self.act[st].iter().sum()
     }
 }
 
@@ -224,10 +228,7 @@ pub fn count(cfg: &Config, s: &State, memo: &mut HashMap<State, Counts>) -> Coun
     let acts = cfg.actions(s);
     let mut c = Counts::default();
     c.dec[s.street as usize] = 1;
-    match s.street {
-        0 => c.act_flop[s.next as usize] = acts.len() as u64,
-        st => c.act_late[st as usize - 1] = acts.len() as u64,
-    }
+    c.act[s.street as usize][s.next as usize] = acts.len() as u64;
     for (k, add) in acts {
         match cfg.apply(s, k, add) {
             Step::Next(t) => {
@@ -289,7 +290,7 @@ impl Tree {
         idx
     }
 
-    /// gives every decision its place in the tables; rows(seat, street) = hands on the flop, buckets later
+    /// gives every decision its place in the tables; rows(seat, street) = hands on the starting street, buckets later
     pub fn layout(&mut self, rows: impl Fn(usize, usize) -> u64) -> u64 {
         let mut off = 0u64;
         for nd in self.nodes.iter_mut().skip(2) {

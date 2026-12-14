@@ -1,7 +1,8 @@
 # multiway
 
-A feasibility prototype: a no-limit hold'em **flop** solver for 2 to 6 players, written from scratch (no solver
-library). One spot in as JSON on stdin, a strategy out as JSON on stdout, close to the heads-up `khsolve` tool.
+A feasibility prototype: a no-limit hold'em solver for 2 to 6 players, written from scratch (no solver library).
+A spot starts on the **flop**, the **turn** or the **river**. One spot in as JSON on stdin, a strategy out as JSON on
+stdout, close to the heads-up `khsolve` tool.
 
 With three or more players there is no guarantee that this method reaches an equilibrium. This tool does not measure
 how far from one it is (see "Not verified").
@@ -13,7 +14,7 @@ how far from one it is (see "Not verified").
 ## Method
 
 External-sampling Monte Carlo CFR. One iteration = for each player in turn: deal every player a hand from their
-range, deal a turn and a river, then walk the betting tree trying every action at that player's decisions and one
+range, deal the cards still to come (turn and river, river only, or none), then walk the betting tree trying every action at that player's decisions and one
 sampled action at everybody else's. Regrets and average weights are linear-weighted by iteration number by default.
 
 The average strategy is collected on separate walks (`avg_paths` per player per iteration) in which the player follows
@@ -26,9 +27,12 @@ Threads share the tables without locks, so some updates are lost. One thread wit
 
 | | |
 |---|---|
-| Start | The flop only (3 board cards). |
-| Flop hands | Exact: one table row per combo. |
-| Turn and river hands | Bucketed. River bucket = where the hand stands on the final board among every hand in any player's starting range (share it beats, ties half), cut into `river_buckets` equal slices. Turn bucket = the rank of its average river standing, cut into `turn_buckets` slices. Defaults 30 and 30, at most 255. |
+| Start | The flop (3 board cards), the turn (4) or the river (5). |
+| Hands on the starting street | Exact: one table row per combo, whichever street that is. |
+| Flop start: turn and river hands | Bucketed, as described in the next row. |
+| Turn start: river hands | Bucketed into `river_buckets` slices on the real five-card board (`turn_buckets` is not used). Not exact: exact river hands would need a row per combo per river card (46 times the rows of a river start) and that many more iterations; the bucketed table is what the flop start already uses. |
+| River start | Nothing is bucketed and no card is dealt: every decision has a row per combo. |
+| Buckets | River bucket = where the hand stands on the final board among every hand in any player's starting range (share it beats, ties half), cut into `river_buckets` equal slices. Turn bucket = the rank of its average river standing, cut into `turn_buckets` slices. Defaults 30 and 30, at most 255. |
 | What a bucket forgets | The turn and river cards themselves (board texture), draws as such (a flush draw and a made hand of equal average strength share a turn bucket), and blockers. The betting history is remembered in full. |
 | Bets | `bet`: shares of the pot, default `33%,75%`. |
 | Raises | `raise`: `3x` (multiple of the bet faced) or `NN%` (of the pot after calling), default `3x`. |
@@ -53,11 +57,18 @@ Threads share the tables without locks, so some updates are lost. One thread wit
 }
 ```
 
-- `players`: in the order they act after the flop (first to act first). `pos` is only a label. `range` is a range
-  string (`66+,AJs+,KQo,QQ-22,AQs-A2s,JTs-54s,T9s:0.5,AhKd`) or `{"AhKd": 0.5}`. `stack` per player overrides the
-  shared `stack`.
-- `pot`, `stack`: whole numbers in one unit, as in khsolve.
-- `bet`, `raise`, and `sizes` per street (`{"turn": ["66%", "a"], "river": ["66%", "a"]}` = [bets, raises]), as in khsolve.
+- `board`: 3, 4 or 5 cards. The solve starts on the street the board is at: `["Ks","7d","2c","9h"]` starts on the
+  turn. The output then has `"start": "turn"` (or `"river"`; a flop start prints no `start`).
+- `players`: the players still in the hand, in the order they act after the flop (first to act first). Somebody
+  who folded earlier is left out. `pos` is only a label. `stack` per player overrides the shared `stack`.
+- `range`: a range string (`66+,AJs+,KQo,QQ-22,AQs-A2s,JTs-54s,T9s:0.5,AhKd`) or explicit weighted combos,
+  `{"AhKd": 0.5, "7s7c": 1.0}`: four characters per combo, either card first, weight 0 to 1 (clamped). A combo with
+  weight 0, or one that holds a board card, is dropped. Hands are dealt in proportion to their weights; a deal in
+  which two players hold the same card is thrown away and dealt again.
+- `pot`, `stack`: whole numbers in one unit, as in khsolve, as they stand at the START of the street being solved.
+  Chips that went in on earlier streets are in `pot` and out of the stacks.
+- `bet`, `raise`, and `sizes` per street (`{"turn": ["66%", "a"], "river": ["66%", "a"]}` = [bets, raises]), as in
+  khsolve. A turn start uses the `turn` and `river` entries, a river start the `river` entry.
 - `raise_cap`, `allin_threshold`, `turn_buckets`, `river_buckets`: see the table.
 - `max_iter`, `max_ms` (default 10000): stop at the first reached. `seed`, `threads` (default 1), `max_gb` (default 12).
 - `linear` (default true), `avg_paths` (default 1).
@@ -72,8 +83,35 @@ street, table cells), `ev` (each player's average sampled value in chips; `ev_su
 
 - `node`: `player` (the `pos` label), `seat`, `actions`, `freq` (share of the range per action), `bets` (chips in per
   seat), and `hand` when asked (`strategy`, `weight`; no per-hand value or equity in this prototype).
-- with `dump`: `nodes`, keyed by the action path (`""`, `"x"`, `"x.b99.c"`), every flop decision with `strategy` and
-  `weights` per hand; where the flop ends, `ranges` per player.
+- with `dump`: `nodes`, keyed by the action path (`""`, `"x"`, `"x.b99.c"`), every decision of the starting street
+  (flop, turn or river) with `strategy` and `weights` per hand; where that street ends, `ranges` per player.
+
+### From one street to the next
+
+Where a street ends in a dump (`"ends": true`), `nodes["<path>"].ranges["<pos>"]` is that player's range as it stands
+there: an object of combo to weight. It goes into the next solve unchanged, as that player's `range`:
+
+```json
+{
+  "board": ["Ks", "7d", "2c", "9h"],
+  "players": [
+    {"pos": "SB",  "range": {"KhKd": 0.61, "QsJs": 1.0}},
+    {"pos": "BB",  "range": {"2h2d": 0.97, "AdKc": 0.4}},
+    {"pos": "BTN", "range": {"AhAd": 0.12, "6c5c": 1.0}}
+  ],
+  "pot": 300, "stack": 900, "dump": true
+}
+```
+
+Add the new card to `board`, leave out anybody who folded, and give `pot` and the stacks as they are after the
+earlier betting (the end node's `bets` are the chips each seat put in). Hands that hold the new card are dropped by
+the reader. The `weights` object of a decision has the same shape (the acting player's range on arriving there) and
+can be fed the same way. Weights in `ranges` are rounded to three places, and a hand under 0.0005 is left out.
+Without a dump, `ranges: true` after a `history` gives the same objects.
+
+`multiway diff a.json b.json` compares the starting street's decisions whichever street that is (its `all_flop` and
+`flop_decisions_compared` names are kept from the flop-only version). `freq` in its output is about action shares per
+decision: the largest gap over every decision, over those reached at least 1% of the time, and the reach-weighted mean.
 
 ## Measured (tiny runs on a laptop, one thread unless said)
 
@@ -107,9 +145,49 @@ one-second runs:
 
 Four threads on the 3-player spot: 276,700 iterations a second against 68,700 with one.
 
+### Later-street starts (laptop, `threads: 2`)
+
+Three players, the three ranges of the first line of `spots3/btn-sb-bb-100.jsonl`, pot 1000, stacks 13000, sizes
+`66%` / `a` on the turn and river, 100 river buckets. River start on 4s 3h 2d Kc 9s (122 / 338 / 482 combos); turn
+start on 4s 3h 2d Kc (129 / 358 / 510 combos). Two runs, seeds 1 and 2, compared with `multiway diff`. Gaps are in
+points of an action's share of the range at a decision.
+
+| start | decisions | iterations a second | peak memory | run | largest gap, decisions reached 1%+ | largest gap, all 33 decisions |
+|---|---|---|---|---|---|---|
+| river | 33 river | 730,000 | 7 MB | 5 s | 1.0 | 12.4 |
+| | | | | 20 s | 0.8 | 7.6 |
+| | | | | 60 s | 0.8 | 11.8 |
+| | | | | 115 s | 0.8 | 6.6 |
+| turn | 33 turn, 168 river | 500,000 | 8 MB | 5 s | 2.0 | 3.6 |
+| | | | | 20 s | 1.6 | 5.1 |
+| | | | | 60 s | 1.0 | 6.2 |
+| | | | | 115 s | 1.3 | 2.1 |
+
+The decisions that are reached at least 1% of the time (9 to 12 of the 33) agree within 2 points after 5 seconds.
+Over all 33 decisions the two seeds do NOT come within 2 points in 115 seconds on either street. The decisions that
+stay apart are reached less than once in 10,000 hands and the acting player's range there is close to empty (on this
+river the first player bets 0.1% of the time, so its range after its own bet is a tenth of one combo); their shares
+are a ratio of two very small numbers. Per-hand strategies differ more than the shares do (turn, 115 s: total
+variation 0.018 at the first decision, range-weighted).
+
+Toy check with a known answer (a `cargo test`): river start, two players, the bettor holds the nuts or nothing half
+and half, the other a bluff catcher, one pot-sized bet. 100,000 iterations (0.1 s): the nuts bet 100%, the bluff
+bets 50%, the catcher calls 50%, all within 0.03; values 75 / 25 of a pot of 100 within 2.
+
 ## Not verified
 
-- Distance from equilibrium. There is no best-response calculation. Two seeds agreeing is not proof.
+- Distance from equilibrium. There is no best-response calculation. Two seeds agreeing is not proof. This holds
+  for turn and river starts as well: with three or more players there is no equilibrium guarantee, and no
+  exploitability was measured on any street. The only later-street result checked against a known answer is the
+  two-player river toy above.
+- Turn and river starts against the heads-up solver, or against any other solver.
+- Turn starts with exact river hands: not built. The river under a turn start is bucketed, and those river
+  strategies were not inspected.
+- A chain of solves (flop dump, then turn, then river) on a real hand, beyond the small test that feeds a flop
+  dump's ranges into a turn start. Ranges that come in rounded to three places, and the buckets being cut from the
+  narrowed ranges, were not studied.
+- The stored-output test (`flop_start_is_unchanged`) on anything but an Apple-silicon Mac; it should hold wherever
+  f32 arithmetic is IEEE, which was not tried.
 - Agreement with the heads-up solver on a two-player spot.
 - Any run on a GitHub Actions runner: speeds above are from a laptop.
 - Runs longer than 8 seconds or beyond 1.2M iterations; 4 and 5 players beyond one second (their strategies were
