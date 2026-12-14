@@ -1,8 +1,10 @@
 // external-sampling Monte Carlo CFR for any number of players.
 //
-// One iteration = for each player in turn: deal everybody a hand from their range and deal the turn and river, then
-// walk the tree trying EVERY action at that player's decisions and ONE sampled action at everybody else's. Regrets
-// are stored per (decision, hand) on the flop and per (decision, hand bucket) on the turn and river.
+// One iteration = for each player in turn: deal everybody a hand from their range and deal the cards still to come,
+// then walk the tree trying EVERY action at that player's decisions and ONE sampled action at everybody else's.
+// Regrets are stored per (decision, hand) on the street the solve starts on (flop, turn or river) and per
+// (decision, hand bucket) on the streets after it (or, for a turn start with river_exact, per (decision, river card,
+// hand) on the river).
 //
 // The average strategy is collected by separate cheap walks (see avg_pass) so that with three or more players it is
 // weighted by the player's own reach only.
@@ -84,7 +86,8 @@ pub struct Hand {
 pub struct Solver {
     pub n: usize,
     pub pot: i32,
-    pub board: [Card; 3],
+    pub board: Vec<Card>, // 3, 4 or 5 cards
+    pub start: usize,     // the street the solve starts on: 0 flop, 1 turn, 2 river
     pub tree: Tree,
     pub hands: Vec<Vec<Hand>>,
     cum: Vec<Vec<f32>>,
@@ -95,10 +98,13 @@ pub struct Solver {
     #[allow(dead_code)]
     pub rb: usize,
     pool: usize,
-    turn_bucket: Vec<u8>,  // [turn card][uid]
-    river_bucket: Vec<u8>, // [turn card * 52 + river card][uid]
+    turn_bucket: Vec<u8>,  // [turn card][uid]; flop starts only
+    river_bucket: Vec<u8>, // flop start: [turn card * 52 + river card][uid]; turn start: [river card][uid]
     pub linear: bool,
     pub avg_paths: usize,
+    /// turn start only: the river has a row per hand per river card instead of a row per bucket
+    pub river_exact: bool,
+    river_slot: [u8; 52], // a river card's place among the cards that are not on the board
 }
 
 /// one deal: everybody's hand, the turn and the river, and what each player's table row is on each street
@@ -117,7 +123,7 @@ pub struct Stats {
 
 impl Solver {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(n: usize, pot: i32, board: [Card; 3], mut tree: Tree, ranges: Vec<Vec<(Card, Card, f32)>>, tb: usize, rb: usize, linear: bool, avg_paths: usize) -> Solver {
+    pub fn new(n: usize, pot: i32, board: &[Card], mut tree: Tree, ranges: Vec<Vec<(Card, Card, f32)>>, tb: usize, rb: usize, linear: bool, avg_paths: usize, river_exact: bool) -> Solver {
         // the pool: every distinct hand, weighted by how often anybody holds it
         let mut pool: Vec<([Card; 2], f32)> = Vec::new();
         let mut hands = Vec::new();
@@ -144,15 +150,38 @@ impl Solver {
             cum.push(cs);
         }
         let np = pool.len();
+        let start = board.len() - 3;
         // river bucket: where the hand stands among the pool on that final board (share of the pool it beats, ties half).
         // turn bucket: where its average river standing ranks among the pool on that turn card.
-        let mut river_bucket = vec![0u8; 52 * 52 * np];
-        let mut turn_bucket = vec![0u8; 52 * np];
-        let mut ehs = vec![0f32; 52 * np];
+        // A turn start has one bucket table (per river card); a river start has none: every row is an exact hand.
+        let river_exact = river_exact && start == 1;
+        let mut river_slot = [0u8; 52];
+        let live = (0..52u8).filter(|c| !board.contains(c)).enumerate().map(|(i, c)| river_slot[c as usize] = i as u8).count();
+        let mut river_bucket = vec![0u8; if river_exact { 0 } else { [52 * 52, 52, 0][start] * np }];
+        let mut turn_bucket = vec![0u8; if start == 0 { 52 * np } else { 0 }];
+        let mut ehs = vec![0f32; if start == 0 { 52 * np } else { 0 }];
         let dead = |c: Card| board.contains(&c);
         let mut order: Vec<(u32, usize)> = Vec::with_capacity(np);
         let mut pct = vec![0f32; np];
-        for t in 0..52u8 {
+        if start == 1 && !river_exact {
+            for r in 0..52u8 {
+                if dead(r) {
+                    continue;
+                }
+                order.clear();
+                for (i, (c, _)) in pool.iter().enumerate() {
+                    if !c.contains(&r) {
+                        order.push((eval(&[board[0], board[1], board[2], board[3], r, c[0], c[1]]), i));
+                    }
+                }
+                order.sort_unstable();
+                percentiles(&order, |i| pool[i].1, &mut pct);
+                for &(_, i) in &order {
+                    river_bucket[r as usize * np + i] = ((pct[i] * rb as f32) as usize).min(rb - 1) as u8;
+                }
+            }
+        }
+        for t in (0..52u8).filter(|_| start == 0) {
             if dead(t) {
                 continue;
             }
@@ -179,7 +208,7 @@ impl Solver {
             }
         }
         let mut order_f: Vec<(u32, usize)> = Vec::with_capacity(np);
-        for t in 0..52u8 {
+        for t in (0..52u8).filter(|_| start == 0) {
             if dead(t) {
                 continue;
             }
@@ -197,11 +226,12 @@ impl Solver {
             }
         }
         let size = tree.layout(|p, st| match st {
-            0 => hands[p].len() as u64,
+            s if s == start => hands[p].len() as u64,
             1 => tb as u64,
+            _ if river_exact => (live * hands[p].len()) as u64,
             _ => rb as u64,
         }) as usize;
-        Solver { n, pot, board, tree, hands, cum, regret: Table::new(size), strat: Table::new(size), tb, rb, pool: np, turn_bucket, river_bucket, linear, avg_paths }
+        Solver { n, pot, board: board.to_vec(), start, tree, hands, cum, regret: Table::new(size), strat: Table::new(size), tb, rb, pool: np, turn_bucket, river_bucket, linear, avg_paths, river_exact, river_slot }
     }
 
     pub fn table_bytes(&self) -> u64 {
@@ -211,17 +241,21 @@ impl Solver {
         (self.tree.nodes.len() * std::mem::size_of::<crate::tree::Node>() + self.tree.edges.len() * std::mem::size_of::<crate::tree::Edge>() + self.river_bucket.len() + self.turn_bucket.len()) as u64
     }
 
-    /// the table row of a hand at a street, given the cards dealt since the flop
+    /// the table row of a hand at a street (the starting street or later), given the turn and river cards
     pub fn row(&self, p: usize, h: usize, street: usize, turn: Card, river: Card) -> usize {
         let uid = self.hands[p][h].uid;
         match street {
-            0 => h,
+            s if s == self.start => h,
             1 => self.turn_bucket[turn as usize * self.pool + uid] as usize,
-            _ => self.river_bucket[(turn as usize * 52 + river as usize) * self.pool + uid] as usize,
+            _ if self.river_exact => self.river_slot[river as usize] as usize * self.hands[p].len() + h,
+            _ if self.start == 0 => self.river_bucket[(turn as usize * 52 + river as usize) * self.pool + uid] as usize,
+            _ => self.river_bucket[river as usize * self.pool + uid] as usize,
         }
     }
 
-    fn deal(&self, rng: &mut Rng) -> Deal {
+    /// every player's hand (its place in that player's range) by rejection: each drawn in proportion to its weight,
+    /// the whole draw thrown away when two players' hands share a card. Returns the cards used, board included.
+    pub fn pick_hands(&self, rng: &mut Rng) -> ([usize; MAXP], u64) {
         let bmask = self.board.iter().fold(0u64, |m, &c| m | 1 << c);
         let mut pick = [0usize; MAXP];
         let mut used;
@@ -244,6 +278,11 @@ impl Solver {
                 break;
             }
         }
+        (pick, used)
+    }
+
+    fn deal(&self, rng: &mut Rng) -> Deal {
+        let (pick, mut used) = self.pick_hands(rng);
         let mut card = || loop {
             let c = rng.below(52) as u8;
             if used >> c & 1 == 0 {
@@ -251,12 +290,19 @@ impl Solver {
                 return c;
             }
         };
-        let (t, r) = (card(), card());
+        let (t, r) = match self.start {
+            0 => {
+                let t = card();
+                (t, card())
+            }
+            1 => (self.board[3], card()),
+            _ => (self.board[3], self.board[4]),
+        };
         let mut d = Deal { rows: [[0; 3]; MAXP], rank: [0; MAXP] };
         for p in 0..self.n {
             let h = &self.hands[p][pick[p]];
             d.rank[p] = eval(&[self.board[0], self.board[1], self.board[2], t, r, h.c[0], h.c[1]]);
-            for st in 0..3 {
+            for st in self.start..3 {
                 d.rows[p][st] = self.row(p, pick[p], st, t, r) as u32;
             }
         }
@@ -475,5 +521,43 @@ fn percentiles(sorted: &[(u32, usize)], w: impl Fn(usize) -> f32, out: &mut [f32
         }
         below += tie;
         i = j;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cards::hand_from_str;
+    use crate::tree::Config;
+
+    /// the sampler alone: a hand with weight 0.25 comes a quarter as often as one with weight 1
+    #[test]
+    fn weights_steer_the_deal() {
+        let cfg = Config { n: 2, pot: 100, bets: [vec![], vec![], vec![]], raises: [vec![], vec![], vec![]], raise_cap: 0, allin_thr: 0.0 };
+        let board: Vec<Card> = ["2c", "3d", "7h", "9s", "Kc"].iter().map(|c| crate::cards::card_from_str(c).unwrap()).collect();
+        let h = |s: &str, w: f32| {
+            let (a, b) = hand_from_str(s).unwrap();
+            (a, b, w)
+        };
+        // seat 0: a full-weight hand, a quarter-weight hand, and a full-weight hand that shares a card with seat 1
+        let ranges = vec![vec![h("KdKh", 1.0), h("QdJd", 0.25), h("AcQh", 1.0)], vec![h("AcAd", 1.0), h("8s8h", 1.0)]];
+        let tree = Tree::build(&cfg, &cfg.start(&[1000, 1000], 2));
+        let sv = Solver::new(2, 100, &board, tree, ranges, 1, 1, true, 1, false);
+        let mut rng = Rng::new(7);
+        let (mut n, mut blocked) = ([0u32; 3], [0u32; 2]);
+        for _ in 0..400_000 {
+            let (pick, _) = sv.pick_hands(&mut rng);
+            n[pick[0]] += 1;
+            if pick[0] == 2 {
+                blocked[pick[1]] += 1;
+            }
+        }
+        // 400,000 draws: the ratio's standard error is about 0.001, so 0.01 is ten of them
+        let ratio = n[1] as f64 / n[0] as f64;
+        assert!((ratio - 0.25).abs() < 0.01, "weight 0.25 against 1 was dealt at a ratio of {ratio}");
+        // AcQh can only meet 8s8h (AcAd holds the ace of clubs), so it comes half as often as KdKh
+        assert_eq!(blocked[0], 0, "two players were dealt the same card");
+        let half = n[2] as f64 / n[0] as f64;
+        assert!((half - 0.5).abs() < 0.01, "a hand blocked by half the other range came at a ratio of {half}");
     }
 }
